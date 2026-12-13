@@ -25,46 +25,59 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Configure Android SDK and accept licenses
-        run: |
-          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          if [ -z "$SDK_DIR" ] || [ ! -d "$SDK_DIR" ]; then
-            SDK_DIR="/usr/local/lib/android/sdk"
-          fi
-          echo "ANDROID_HOME=$SDK_DIR" >> $GITHUB_ENV
-          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> $GITHUB_ENV
-
-          SDKMANAGER=$(find "$SDK_DIR/cmdline-tools" -name "sdkmanager" -type f 2>/dev/null | head -n 1 || true)
-          if [ -z "$SDKMANAGER" ] && [ -x "$SDK_DIR/tools/bin/sdkmanager" ]; then
-            SDKMANAGER="$SDK_DIR/tools/bin/sdkmanager"
-          fi
-          if [ -n "$SDKMANAGER" ]; then
-            set +o pipefail
-            yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
-            set -o pipefail
-            "$SDKMANAGER" "platforms;android-36" "platform-tools" "build-tools;36.0.0" || true
-          fi
-
-      - name: Set up Gradle 9.3.1
-        uses: gradle/actions/setup-gradle@v4
+      - name: Set up Android SDK (API 36.1 & Build Tools 36.0.0)
+        uses: android-actions/setup-android@v4
         with:
-          gradle-version: '9.3.1'
+          packages: 'platform-tools platforms;android-36.1 platforms;android-36 build-tools;36.0.0'
 
-      - name: Prepare debug signing keystore
+      - name: Accept Android SDK licenses
         run: |
-          if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
-            else
-              keytool -genkeypair -v -keystore debug.keystore \
-                -storepass android -alias androiddebugkey -keypass android \
-                -keyalg RSA -keysize 2048 -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
-            fi
+          set +o pipefail
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          set -o pipefail
+          ls -la "$ANDROID_HOME/platforms"
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-9.3.1-${{ hashFiles('**/*.gradle*', '**/libs.versions.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-9.3.1-
+
+      - name: Install Gradle 9.3.1
+        run: |
+          GRADLE_DIR="$HOME/gradle/gradle-9.3.1"
+          if [ ! -x "$GRADLE_DIR/bin/gradle" ]; then
+            mkdir -p "$HOME/gradle"
+            curl -fsSL https://services.gradle.org/distributions/gradle-9.3.1-bin.zip -o /tmp/gradle-9.3.1-bin.zip
+            unzip -q /tmp/gradle-9.3.1-bin.zip -d "$HOME/gradle"
+            rm -f /tmp/gradle-9.3.1-bin.zip
           fi
+          echo "$GRADLE_DIR/bin" >> "$GITHUB_PATH"
+          "$GRADLE_DIR/bin/gradle" --version
+
+      - name: Prepare signing keystore and env defaults
+        run: |
+          if [ ! -f .env.example ]; then
+            touch .env.example
+          fi
+          if [ ! -s debug.keystore ] && [ -s debug.keystore.base64 ]; then
+            tr -d '\r\n' < debug.keystore.base64 | base64 -d > debug.keystore || rm -f debug.keystore
+          fi
+          if [ ! -s debug.keystore ]; then
+            rm -f debug.keystore
+            keytool -genkeypair -v -keystore debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          ls -lh debug.keystore
 
       - name: Build Installable APK
-        run: gradle :app:assembleDebug --no-daemon --stacktrace
+        run: gradle :app:assembleDebug --no-daemon --no-configuration-cache --stacktrace -Dorg.gradle.jvmargs="-Xmx3g -Dfile.encoding=UTF-8"
 
       - name: Prepare APK output
         run: |
@@ -81,9 +94,19 @@ jobs:
 
       - name: Publish Direct Download APK to GitHub Releases
         if: github.event_name != 'pull_request'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'latest' }}
-          name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'Aravalli Furniture Latest APK' }}
-          make_latest: true
-          files: artifacts/Aravalli-Furniture.apk
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="latest"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/Aravalli-Furniture.apk --clobber
+          else
+            gh release create "$TAG" artifacts/Aravalli-Furniture.apk \
+              --target "${GITHUB_SHA}" \
+              --title "Aravalli Furniture Latest APK" \
+              --notes "Installable Android APK for Aravalli Steel PVC Furniture" \
+              --latest
+          fi
